@@ -1,0 +1,148 @@
+# D-Tools SI extraction pipeline
+
+Extracts D-Tools SI "Subscribe" objects to JSON using the
+[`dtools-si`](https://pypi.org/project/dtools-si/) wrapper's async client (`dtools_si.aio`, 0.3.0+).
+
+Status: **Projects** and **Time sheets** done. Next: tasks, service orders, service plans.
+
+## Setup (Python 3.11+)
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate          # Windows  (source .venv/bin/activate on Linux/macOS)
+pip install -r requirements.txt     # installs dtools-si[async] from GitHub until 0.3.0 is on PyPI
+copy .env.example .env          # then put your key in DTOOLS_API_KEY
+```
+
+## Usage
+
+One entry point; the first argument is the object to extract:
+
+```bash
+python extract.py -h                  # list objects
+python extract.py <object> -h         # options for that object
+python extract.py <object> [options]
+```
+
+Objects: `projects`, `timesheets`. Each object only accepts its own options
+(e.g. `--project-number` is projects-only).
+
+### Run every object: `all`
+
+```bash
+python extract.py all                                    # every object, new items only
+python extract.py all --include-imported --no-mark-imported
+python extract.py all --objects timesheets projects      # chosen objects, in that order
+python extract.py all --skip projects
+python extract.py all --fail-fast                        # stop at the first object that fails
+```
+
+- Objects run one after another; each one still fetches its items concurrently.
+- `all` accepts the options every object shares (filters, paging, run control).
+  Object-specific options (e.g. `--project-number`) keep their defaults; run that object
+  on its own to set them.
+- If an object fails (e.g. its masterlist request errors), the rest still run unless
+  `--fail-fast` is set. A summary of every object is logged at the end, and the exit code
+  is 1 if any object failed or had failed items.
+
+## Flow
+
+1. Fetch **all** masterlist pages first (so marking items as imported can't shift pages).
+   Page 1 comes first to read `TotalCount`; the remaining pages are fetched concurrently.
+2. Save the masterlist to `data/<object>/masterlist.json`.
+3. Process all entries **concurrently** (up to `--concurrency` requests in flight). Each entry
+   still runs in order: get the details by id, save to `data/<object>/ids/`, then mark it as
+   imported. An item is marked only after its JSON is saved.
+
+## Projects
+
+```bash
+python extract.py projects                                     # new (not yet imported) projects
+python extract.py projects --include-imported --no-mark-imported   # full re-pull, leave flags alone
+python extract.py projects --masterlist-only --include-imported --include-deleted
+python extract.py projects --only-id <project-id> --no-mark-imported -v
+python extract.py projects -h                                  # all options
+```
+
+| Option | Purpose |
+|---|---|
+| `--include-imported` / `--include-deleted` | Masterlist filters (API defaults are false) |
+| `--search-text`, `--project-number`, `--client` (repeatable), `--progress` (repeatable) | Masterlist filters |
+| `--page-size`, `--max-pages` | Paging |
+| `--aggregate-by`, `--get-adjustments-by-item` | Passed to `get_project` |
+| `--masterlist-only` | Only save the masterlist |
+| `--no-mark-imported` | Don't mark items as imported (safe for testing) |
+| `--skip-existing`, `--only-id`, `--limit` | Limit what gets processed |
+| `--concurrency` | Max API requests in flight at once (default 5). Lower it if you hit rate limits |
+| `--retries`, `--backoff` | Retries on network errors / HTTP 429 / 5xx, waiting `backoff * 2**attempt` s (a `Retry-After` header wins) |
+| `--timeout` | Request timeout in seconds (default 60) |
+| `--data-dir` | Output root (default `./data`) |
+
+### Output
+
+```
+data/projects/masterlist.json        all masterlist entries + extraction params
+data/projects/ids/<id>.json          base project
+data/projects/ids/<id>_<co>.json     change order <co>, e.g. proj1_1.json
+data/projects/_runs/run_<stamp>.json run summary: saved / skipped / marked / failed, elapsed time
+```
+
+The script exits with code 1 if any item failed, so a scheduler can flag the run.
+
+## Time sheets
+
+```bash
+python extract.py timesheets --include-imported --no-mark-imported --limit 20 -v   # safe first test
+python extract.py timesheets                                   # new (not yet imported) time sheets
+python extract.py timesheets --masterlist-only --include-imported --include-deleted
+python extract.py timesheets -h
+```
+
+Options are the same as projects (masterlist filters: `--include-imported`, `--include-deleted`,
+`--search-text`, `--client`), without the project-only ones (`--project-number`, `--progress`,
+`--aggregate-by`, `--get-adjustments-by-item`).
+
+```
+data/timesheets/masterlist.json
+data/timesheets/ids/<timesheet id>.json
+data/timesheets/_runs/run_<stamp>.json
+```
+
+## Code layout
+
+| File | Purpose |
+|---|---|
+| `pipeline/runner.py` | Shared async flow and CLI options (`Extractor` base class) |
+| `pipeline/common.py` | Helpers: config, JSON writing, masterlist paging |
+| `pipeline/projects.py` | Projects + change orders (`<id>_<co>.json` naming) |
+| `pipeline/timesheets.py` | Time sheets |
+
+| `pipeline/registry.py` | Objects available to `extract.py` |
+| `extract.py` | Single command-line entry point |
+
+To add an object, subclass `Extractor` (client, list method, detail and mark-as-imported
+calls) and add it to `pipeline/registry.py`; it then appears in `extract.py`.
+
+## Notes
+
+- The run summary is written even if the run fails or is stopped with Ctrl+C.
+- The list field name in each response is detected (e.g. `Projects`, `TimeSheets`); the
+  log's first line shows which field was found, and the masterlist file uses that name.
+- Log lines are printed as items finish, so `[n/total]` order differs from masterlist order.
+- Id and change-order fields are read from `Id`/`ProjectId` and `CONumber`/`CoNumber`/
+  `ChangeOrderNumber` (see `ID_KEYS` / `CO_KEYS` in `pipeline/projects.py`). A missing,
+  empty or `0` change order counts as the base project.
+
+## PowerShell version (no Python)
+
+`extract_projects.ps1` runs the same flow and writes the same output layout. It calls the
+REST API directly instead of using `dtools-si`. It works on Windows PowerShell 5.1 and PowerShell 7+.
+
+```powershell
+.\extract_projects.ps1 -IncludeImported -NoMarkImported -Verbose
+.\extract_projects.ps1 -MasterlistOnly -IncludeImported -IncludeDeleted
+.\extract_projects.ps1 -OnlyId <project-id> -Client "Acme" -Client "Globex"
+Get-Help .\extract_projects.ps1 -Detailed
+```
+
+If scripts are blocked: `powershell -ExecutionPolicy Bypass -File .\extract_projects.ps1 ...`

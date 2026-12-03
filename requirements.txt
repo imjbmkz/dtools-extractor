@@ -1,0 +1,5 @@
+# dtools-si 0.3.0+ with the async extra (httpx).
+# 0.3.0 isn't on PyPI yet, so install from GitHub. Once it's published, use:
+#   dtools-si[async]>=0.3.0
+dtools-si[async] @ git+https://github.com/imjbmkz/dtools_si.git@main
+python-dotenv
