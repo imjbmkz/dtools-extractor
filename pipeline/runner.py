@@ -3,8 +3,11 @@
 Flow for every object:
     1. Fetch ALL masterlist pages (before marking anything, so pages don't shift).
     2. Save data/<name>/masterlist.json.
-    3. Concurrently, per item: get details -> save data/<name>/ids/<file>.json -> mark as imported.
-       If extraction fails the item is skipped and NOT marked; the error is logged.
+    3. Concurrently, per item: get details (and site notes, for tasks / service orders)
+       -> save data/<name>/ids/<file>.json (and data/<name>/site_notes/<file>.json)
+       -> mark as imported.
+       If any extraction call fails the item is skipped, nothing is saved for it and it is
+       NOT marked; the error is logged.
 
 Logging (see pipeline/logs.py), searchable keywords:
     OBJECT START / OBJECT END   per object, END carries the counts
@@ -22,7 +25,7 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable
 
 from .common import (
     DEFAULT_DATA_DIR, ROOT_DIR, describe_error, fetch_masterlist, find_first, get_api_key,
@@ -71,6 +74,7 @@ class Extractor:
     title: str = ""                # human name for help text
     list_keys: list[str] = []      # candidate response fields holding the list
     id_keys: list[str] = ["Id"]    # candidate fields holding an item's id
+    has_site_notes: bool = False   # True: also fetch Mobile Install site notes per item
 
     def make_client(self, **options):
         raise NotImplementedError
@@ -84,6 +88,19 @@ class Extractor:
 
     async def mark_imported(self, client, key: ItemKey) -> Any:
         raise NotImplementedError
+
+    async def get_site_notes(self, client, key: ItemKey) -> Any:
+        """Only for objects with has_site_notes = True."""
+        raise NotImplementedError
+
+    def extraction_calls(self, client, key: ItemKey,
+                         args: argparse.Namespace) -> dict[str, Awaitable]:
+        """Calls that make up one item's extraction, keyed by output subfolder.
+        They run concurrently; the item only counts as extracted if all succeed."""
+        calls = {"ids": self.get_detail(client, key, args)}
+        if self.has_site_notes and not getattr(args, "no_site_notes", False):
+            calls["site_notes"] = self.get_site_notes(client, key)
+        return calls
 
     def add_arguments(self, masterlist: argparse._ArgumentGroup,
                       detail: argparse._ArgumentGroup) -> None:
@@ -130,6 +147,10 @@ class Extractor:
         g.add_argument("--page-size", type=int, default=50, help="Page size (default 50).")
         g.add_argument("--max-pages", type=int, help="Stop after this many pages (testing).")
         d = p.add_argument_group("detail settings")
+        if self.has_site_notes:
+            d.add_argument("--no-site-notes", action="store_true",
+                           help="Don't fetch Mobile Install site notes (saved to "
+                                f"data/{self.name}/site_notes/ by default).")
         self.add_arguments(g, d)
 
         r = p.add_argument_group("run control")
@@ -188,9 +209,9 @@ class Extractor:
                            progress: "Progress") -> None:
         """get details -> save JSON -> mark as imported, for one item. Logs one line."""
         fname = self.filename(key)
+        out_dir = ids_dir.parent
         path = ids_dir / fname
         ident = self._ident(key)
-        rel = f"{self.name}/ids/{fname}"
 
         if args.skip_existing and path.exists():
             stats.skipped += 1
@@ -198,15 +219,26 @@ class Extractor:
                      self.name, progress.tick(), ident)
             return
 
-        try:
-            detail = await self.get_detail(client, key, args)
-            await write_json_async(path, detail)
-            stats.extracted += 1
-        except Exception as exc:  # noqa: BLE001 - one item must not stop the run
+        calls = self.extraction_calls(client, key, args)
+        results = await asyncio.gather(*calls.values(), return_exceptions=True)
+        errors = [f"{sub}: {describe_error(r)}" for sub, r in zip(calls, results)
+                  if isinstance(r, BaseException)]
+        if errors:
             stats.extract_failed += 1
             log.error("ITEM FAILED %s %s %s | extraction failed; skipped, not marked as "
-                      "imported | %s", self.name, progress.tick(), ident, describe_error(exc))
+                      "imported | %s", self.name, progress.tick(), ident, "; ".join(errors))
             return
+        try:
+            # Save only once every call succeeded, so an item is never half-saved.
+            for sub, payload in zip(calls, results):
+                await write_json_async(out_dir / sub / fname, payload)
+            stats.extracted += 1
+        except Exception as exc:  # noqa: BLE001 - e.g. disk full / permissions
+            stats.extract_failed += 1
+            log.error("ITEM FAILED %s %s %s | could not save files; not marked as imported | %s",
+                      self.name, progress.tick(), ident, describe_error(exc))
+            return
+        rel = " + ".join(f"{self.name}/{sub}/{fname}" for sub in calls)
 
         if args.no_mark_imported:
             log.info("ITEM OK %s %s %s | extracted (not marked as imported: "

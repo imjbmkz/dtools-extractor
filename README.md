@@ -3,7 +3,7 @@
 Extracts D-Tools SI "Subscribe" objects to JSON using the
 [`dtools-si`](https://pypi.org/project/dtools-si/) wrapper's async client (`dtools_si.aio`, 0.3.0+).
 
-Status: **Projects** and **Time sheets** done. Next: tasks, service orders, service plans.
+Objects: **projects**, **timesheets**, **tasks**, **service_orders**, **service_plans**.
 
 ## Setup (Python 3.11+)
 
@@ -24,8 +24,22 @@ python extract.py <object> -h         # options for that object
 python extract.py <object> [options]
 ```
 
-Objects: `projects`, `timesheets`. Each object only accepts its own options
-(e.g. `--project-number` is projects-only).
+| Object | Output | Object-specific options |
+|---|---|---|
+| `projects` | `ids/<id>.json`, change orders as `ids/<id>_<co>.json` | `--project-number`, `--progress`, `--aggregate-by`, `--get-adjustments-by-item` |
+| `timesheets` | `ids/<id>.json` | – |
+| `tasks` | `ids/<id>.json` + `site_notes/<id>.json` | `--progress`, `--project-id`, `--no-site-notes` |
+| `service_orders` | `ids/<id>.json` + `site_notes/<id>.json` | `--progress`, `--no-site-notes` |
+| `service_plans` | `ids/<id>.json` | `--status` |
+
+All objects share the masterlist filters `--include-imported`, `--include-deleted`,
+`--search-text`, `--client`, and the run/logging options. Each object only accepts its own
+extra options (e.g. `--project-number` is projects-only). Every object also writes
+`data/<object>/masterlist.json`.
+
+For tasks and service orders, the Mobile Install site notes are part of the extraction: if
+either the details or the site notes call fails, nothing is saved for that item and it is not
+marked as imported. Use `--no-site-notes` to skip them.
 
 ### Run every object: `all`
 
@@ -163,6 +177,9 @@ is in progress; just run it again afterwards).
 | `pipeline/lock.py` | Single-run lock |
 | `pipeline/projects.py` | Projects + change orders (`<id>_<co>.json` naming) |
 | `pipeline/timesheets.py` | Time sheets |
+| `pipeline/tasks.py` | Tasks (+ site notes) |
+| `pipeline/service_orders.py` | Service orders (+ site notes) |
+| `pipeline/service_plans.py` | Service plans |
 
 | `pipeline/registry.py` | Objects available to `extract.py` |
 | `extract.py` | Single command-line entry point |
