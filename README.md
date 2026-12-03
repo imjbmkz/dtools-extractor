@@ -178,17 +178,3 @@ calls) and add it to `pipeline/registry.py`; it then appears in `extract.py`.
 - Id and change-order fields are read from `Id`/`ProjectId` and `CONumber`/`CoNumber`/
   `ChangeOrderNumber` (see `ID_KEYS` / `CO_KEYS` in `pipeline/projects.py`). A missing,
   empty or `0` change order counts as the base project.
-
-## PowerShell version (no Python)
-
-`extract_projects.ps1` runs the same flow and writes the same output layout. It calls the
-REST API directly instead of using `dtools-si`. It works on Windows PowerShell 5.1 and PowerShell 7+.
-
-```powershell
-.\extract_projects.ps1 -IncludeImported -NoMarkImported -Verbose
-.\extract_projects.ps1 -MasterlistOnly -IncludeImported -IncludeDeleted
-.\extract_projects.ps1 -OnlyId <project-id> -Client "Acme" -Client "Globex"
-Get-Help .\extract_projects.ps1 -Detailed
-```
-
-If scripts are blocked: `powershell -ExecutionPolicy Bypass -File .\extract_projects.ps1 ...`
