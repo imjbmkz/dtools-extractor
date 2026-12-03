@@ -80,7 +80,7 @@ python extract.py projects -h                                  # all options
 
 | Option | Purpose |
 |---|---|
-| `--include-imported` / `--include-deleted` | Masterlist filters (API defaults are false) |
+| `--include-imported` / `--include-archived` / `--include-deleted` | Masterlist filters (API defaults are false) |
 | `--search-text`, `--project-number`, `--client` (repeatable), `--progress` (repeatable) | Masterlist filters |
 | `--page-size`, `--max-pages` | Paging |
 | `--aggregate-by`, `--get-adjustments-by-item` | Passed to `get_project` |

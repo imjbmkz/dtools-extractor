@@ -110,6 +110,7 @@ class Extractor:
         """Keyword arguments for the list method (besides paging)."""
         return {
             "include_imported": args.include_imported,
+            "include_archived": args.include_archived,
             "include_deleted": args.include_deleted,
             "search_text": args.search_text,
             "clients": args.clients,
@@ -139,6 +140,8 @@ class Extractor:
         g = p.add_argument_group("masterlist settings")
         g.add_argument("--include-imported", action="store_true",
                        help="Include items already marked as imported (API default: false).")
+        g.add_argument("--include-archived", action="store_true",
+                               help="Include items that were already archived (API default: false).")
         g.add_argument("--include-deleted", action="store_true",
                        help="Include items deleted in SI (API default: false).")
         g.add_argument("--search-text", help="Free-text search filter.")
