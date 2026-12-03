@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from .runner import Extractor, cli
+from .runner import Extractor
 
 
 class TimeSheetsExtractor(Extractor):
@@ -32,11 +32,3 @@ class TimeSheetsExtractor(Extractor):
     async def mark_imported(self, client, key):
         return await client.mark_timesheet_as_imported(timesheet_id=key[0])
 
-
-EXTRACTOR = TimeSheetsExtractor()
-build_parser = EXTRACTOR.build_parser
-run = EXTRACTOR.run
-main = EXTRACTOR.main
-
-if __name__ == "__main__":
-    cli(EXTRACTOR)

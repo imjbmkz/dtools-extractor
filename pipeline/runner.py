@@ -4,8 +4,13 @@ Flow for every object:
     1. Fetch ALL masterlist pages (before marking anything, so pages don't shift).
     2. Save data/<name>/masterlist.json.
     3. Concurrently, per item: get details -> save data/<name>/ids/<file>.json -> mark as imported.
-       An item is only marked after its JSON was saved.
-    4. Save a run summary to data/<name>/_runs/run_<stamp>.json.
+       If extraction fails the item is skipped and NOT marked; the error is logged.
+
+Logging (see pipeline/logs.py), searchable keywords:
+    OBJECT START / OBJECT END   per object, END carries the counts
+    MASTERLIST                  masterlist saved
+    ITEM OK / ITEM FAILED / ITEM SKIPPED   one line per item
+    OBJECT FAILED               the object stopped (e.g. masterlist request failed)
 
 Each object subclasses Extractor and fills in the object-specific parts.
 """
@@ -14,14 +19,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .common import (
-    DEFAULT_DATA_DIR, describe_error, fetch_masterlist, find_first, get_api_key, run_stamp,
-    safe_filename, setup_logging, utc_now_iso, write_json, write_json_async,
+    DEFAULT_DATA_DIR, ROOT_DIR, describe_error, fetch_masterlist, find_first, get_api_key,
+    safe_filename, utc_now_iso, write_json_async,
 )
 
 log = logging.getLogger("dtools_extract")
@@ -29,10 +34,41 @@ log = logging.getLogger("dtools_extract")
 ItemKey = tuple  # identifies one item, e.g. (id,) or (project_id, co_number)
 
 
+@dataclass
+class ObjectStats:
+    name: str
+    masterlist: int = 0
+    extracted: int = 0
+    marked: int = 0
+    extract_failed: int = 0
+    mark_failed: int = 0
+    skipped: int = 0
+    seconds: float = 0.0
+    error: str | None = None      # set when the object stopped (e.g. masterlist failed)
+    interrupted: bool = False
+
+    @property
+    def failed(self) -> int:
+        return self.extract_failed + self.mark_failed
+
+    @property
+    def status(self) -> str:
+        if self.interrupted:
+            return "INTERRUPTED"
+        if self.error:
+            return "FAILED"
+        return "PARTIAL" if self.failed else "OK"
+
+    def counts(self) -> str:
+        return (f"masterlist={self.masterlist} extracted={self.extracted} marked={self.marked} "
+                f"failed={self.failed} (extract={self.extract_failed}, mark={self.mark_failed}) "
+                f"skipped={self.skipped}")
+
+
 class Extractor:
     # ---- override in subclasses -------------------------------------------------
     name: str = ""                 # output folder under data/, e.g. "timesheets"
-    title: str = ""                # human name for help text / logs
+    title: str = ""                # human name for help text
     list_keys: list[str] = []      # candidate response fields holding the list
     id_keys: list[str] = ["Id"]    # candidate fields holding an item's id
 
@@ -69,11 +105,8 @@ class Extractor:
     def filename(self, key: ItemKey) -> str:
         return "_".join(safe_filename(part) for part in key if part) + ".json"
 
-    def label(self, key: ItemKey) -> str:
-        return str(key[0])
-
     def describe(self, key: ItemKey) -> dict:
-        """Fields identifying an item in the run summary."""
+        """Fields identifying an item in log lines."""
         return {"id": key[0]}
 
     # ---- shared CLI -------------------------------------------------------------
@@ -118,7 +151,17 @@ class Extractor:
         r.add_argument("--timeout", type=int, default=60, help="Request timeout in seconds.")
         r.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR,
                        help="Root data folder (default ./data).")
-        r.add_argument("-v", "--verbose", action="store_true")
+
+        lg = p.add_argument_group("logging")
+        lg.add_argument("--log-dir", type=Path, default=ROOT_DIR / "logs",
+                        help="Log folder (default ./logs).")
+        lg.add_argument("--log-max-mb", type=float, default=10,
+                        help="Start a new log file once the current one reaches this size "
+                             "in MB (default 10). A new file also starts every day.")
+        lg.add_argument("--log-retention-days", type=int, default=30,
+                        help="Delete log files older than this many days (default 30, 0 = keep all).")
+        lg.add_argument("-v", "--verbose", action="store_true",
+                        help="Debug logging (paging details, HTTP requests).")
         return p
 
     # ---- run --------------------------------------------------------------------
@@ -129,7 +172,7 @@ class Extractor:
         for rec in items:
             key = self.item_key(rec)
             if key is None:
-                log.warning("Masterlist entry without an id, skipped: %s", rec)
+                log.warning("ITEM SKIPPED %s | masterlist entry without an id: %s", self.name, rec)
                 continue
             if key in seen or (args.only_id and key[0] not in args.only_id):
                 continue
@@ -137,112 +180,109 @@ class Extractor:
             targets.append(key)
         return targets[: args.limit] if args.limit else targets
 
+    def _ident(self, key: ItemKey) -> str:
+        return " ".join(f"{k}={v}" for k, v in self.describe(key).items() if v is not None)
+
     async def process_item(self, client, key: ItemKey, ids_dir: Path,
-                           args: argparse.Namespace, summary: dict, progress: "Progress") -> None:
-        """get details -> save JSON -> mark as imported, for one item."""
+                           args: argparse.Namespace, stats: ObjectStats,
+                           progress: "Progress") -> None:
+        """get details -> save JSON -> mark as imported, for one item. Logs one line."""
         fname = self.filename(key)
         path = ids_dir / fname
-        label = self.label(key)
-        entry = {**self.describe(key), "file": fname}
+        ident = self._ident(key)
+        rel = f"{self.name}/ids/{fname}"
 
         if args.skip_existing and path.exists():
-            summary["skipped"].append(entry)
-            log.info("%s %s exists, skipped", progress.tick(), fname)
+            stats.skipped += 1
+            log.info("ITEM SKIPPED %s %s %s | file already exists (--skip-existing)",
+                     self.name, progress.tick(), ident)
             return
 
         try:
             detail = await self.get_detail(client, key, args)
             await write_json_async(path, detail)
-            summary["saved"].append(entry)
+            stats.extracted += 1
         except Exception as exc:  # noqa: BLE001 - one item must not stop the run
-            summary["failed"].append({**entry, "stage": "detail", "error": describe_error(exc)})
-            log.error("%s Failed to extract %s: %s", progress.tick(), label, describe_error(exc))
-            return  # not saved -> not marked, so it's picked up next run
+            stats.extract_failed += 1
+            log.error("ITEM FAILED %s %s %s | extraction failed; skipped, not marked as "
+                      "imported | %s", self.name, progress.tick(), ident, describe_error(exc))
+            return
 
         if args.no_mark_imported:
-            log.info("%s Saved %s -> %s", progress.tick(), label, fname)
+            log.info("ITEM OK %s %s %s | extracted (not marked as imported: "
+                     "--no-mark-imported) -> %s", self.name, progress.tick(), ident, rel)
             return
 
         try:
             await self.mark_imported(client, key)
-            summary["marked_imported"].append(entry)
-            log.info("%s Saved + marked imported %s -> %s", progress.tick(), label, fname)
+            stats.marked += 1
+            log.info("ITEM OK %s %s %s | extracted and marked as imported -> %s",
+                     self.name, progress.tick(), ident, rel)
         except Exception as exc:  # noqa: BLE001
-            summary["failed"].append({**entry, "stage": "mark_imported",
-                                      "error": describe_error(exc)})
-            log.error("%s Saved %s but failed to mark as imported: %s",
-                      progress.tick(), label, describe_error(exc))
+            stats.mark_failed += 1
+            log.error("ITEM FAILED %s %s %s | extracted -> %s, but marking as imported "
+                      "failed | %s", self.name, progress.tick(), ident, rel, describe_error(exc))
 
-    async def run_async(self, args: argparse.Namespace, client=None) -> int:
+    async def run_async(self, args: argparse.Namespace, stats: ObjectStats,
+                        client=None) -> None:
         out_dir = args.data_dir / self.name
-        ids_dir = out_dir / "ids"
         started = utc_now_iso()
-        t0 = time.perf_counter()
-        summary: dict[str, Any] = {
-            "object": self.name,
-            "started_at_utc": started,
-            "parameters": {k: (str(v) if isinstance(v, Path) else v)
-                           for k, v in vars(args).items()},
-            "masterlist_count": 0, "saved": [], "skipped": [], "marked_imported": [],
-            "failed": [],
-        }
         if client is None:
             client = self.make_client(api_key=get_api_key(), timeout=args.timeout,
                                       max_concurrency=args.concurrency,
                                       retries=args.retries, backoff=args.backoff)
+        async with client:
+            filters = self.list_filters(args)
+            found_key, items = await fetch_masterlist(
+                self.list_method(client), list_keys=self.list_keys,
+                page_size=args.page_size, max_pages=args.max_pages, **filters)
+            stats.masterlist = len(items)
+            await write_json_async(out_dir / "masterlist.json", {
+                "extracted_at_utc": started,
+                "parameters": {**filters, "page_size": args.page_size},
+                "total_count": len(items),
+                found_key or self.list_keys[0]: items,
+            })
+            log.info("MASTERLIST %s | %d entries (list field: %s) -> %s/masterlist.json",
+                     self.name, len(items), found_key, self.name)
+
+            if args.masterlist_only:
+                return
+            targets = self.select_targets(items, args)
+            log.info("PROCESSING %s | %d item(s), concurrency %d, mark as imported: %s",
+                     self.name, len(targets), args.concurrency,
+                     "no" if args.no_mark_imported else "yes")
+            progress = Progress(len(targets))
+            await asyncio.gather(*(
+                self.process_item(client, key, out_dir / "ids", args, stats, progress)
+                for key in targets
+            ))
+
+    def run(self, args: argparse.Namespace, client=None) -> ObjectStats:
+        """Run this object; logs OBJECT START/END. Never raises except on Ctrl+C."""
+        stats = ObjectStats(self.name)
+        filters = {k: v for k, v in self.list_filters(args).items() if v not in (None, False)}
+        log.info("OBJECT START %s | filters=%s page_size=%d%s%s", self.name, filters or "{}",
+                 args.page_size, " masterlist-only" if args.masterlist_only else "",
+                 " no-mark-imported" if args.no_mark_imported else "")
+        t0 = time.perf_counter()
         try:
-            async with client:
-                filters = self.list_filters(args)
-                log.info("Extracting %s masterlist...", self.title)
-                found_key, items = await fetch_masterlist(
-                    self.list_method(client), list_keys=self.list_keys,
-                    page_size=args.page_size, max_pages=args.max_pages, **filters)
-                summary["masterlist_count"] = len(items)
-                await write_json_async(out_dir / "masterlist.json", {
-                    "extracted_at_utc": started,
-                    "parameters": {**filters, "page_size": args.page_size},
-                    "total_count": len(items),
-                    found_key or self.list_keys[0]: items,
-                })
-                log.info("Saved masterlist: %d entries -> %s", len(items),
-                         out_dir / "masterlist.json")
-
-                if not args.masterlist_only:
-                    targets = self.select_targets(items, args)
-                    log.info("Processing %d %s with concurrency %d...",
-                             len(targets), self.title, args.concurrency)
-                    progress = Progress(len(targets))
-                    await asyncio.gather(*(
-                        self.process_item(client, key, ids_dir, args, summary, progress)
-                        for key in targets
-                    ))
+            asyncio.run(self.run_async(args, stats, client=client))
+        except KeyboardInterrupt:
+            stats.interrupted = True
+            raise
+        except Exception as exc:  # noqa: BLE001 - e.g. masterlist request failed
+            stats.error = describe_error(exc)
+            log.error("OBJECT FAILED %s | %s", self.name, stats.error)
         finally:
-            # Written even on errors or Ctrl+C, so you can see what got done
-            summary["finished_at_utc"] = utc_now_iso()
-            summary["elapsed_seconds"] = round(time.perf_counter() - t0, 1)
-            write_json(out_dir / "_runs" / f"run_{run_stamp()}.json", summary)
-
-        log.info("Done in %.1fs. saved=%d skipped=%d marked_imported=%d failed=%d",
-                 summary["elapsed_seconds"], len(summary["saved"]), len(summary["skipped"]),
-                 len(summary["marked_imported"]), len(summary["failed"]))
-        return 1 if summary["failed"] else 0
-
-    def run(self, args: argparse.Namespace, client=None) -> int:
-        return asyncio.run(self.run_async(args, client=client))
-
-    def execute(self, args: argparse.Namespace) -> int:
-        """Validate parsed options, set up logging and run."""
-        if args.concurrency < 1:
-            raise SystemExit("--concurrency must be at least 1")
-        setup_logging(args.verbose)
-        return self.run(args)
-
-    def main(self, argv: list[str] | None = None) -> int:
-        return self.execute(self.build_parser().parse_args(argv))
+            stats.seconds = time.perf_counter() - t0
+            log.info("OBJECT END %s | status=%s %s | %.1fs", self.name, stats.status,
+                     stats.counts(), stats.seconds)
+        return stats
 
 
 class Progress:
-    """Counts finished items for '[n/total]' log lines (safe: single event loop)."""
+    """Counts finished items for '[n/total]' (safe: single event loop)."""
 
     def __init__(self, total: int) -> None:
         self.total, self.done = total, 0
@@ -250,7 +290,3 @@ class Progress:
     def tick(self) -> str:
         self.done += 1
         return f"[{self.done}/{self.total}]"
-
-
-def cli(extractor: Extractor) -> None:
-    sys.exit(extractor.main())

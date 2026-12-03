@@ -42,7 +42,7 @@ python extract.py all --fail-fast                        # stop at the first obj
   Object-specific options (e.g. `--project-number`) keep their defaults; run that object
   on its own to set them.
 - If an object fails (e.g. its masterlist request errors), the rest still run unless
-  `--fail-fast` is set. A summary of every object is logged at the end, and the exit code
+  `--fail-fast` is set. The `RUN END` log line has every object's counts, and the exit code
   is 1 if any object failed or had failed items.
 
 ## Flow
@@ -84,7 +84,6 @@ python extract.py projects -h                                  # all options
 data/projects/masterlist.json        all masterlist entries + extraction params
 data/projects/ids/<id>.json          base project
 data/projects/ids/<id>_<co>.json     change order <co>, e.g. proj1_1.json
-data/projects/_runs/run_<stamp>.json run summary: saved / skipped / marked / failed, elapsed time
 ```
 
 The script exits with code 1 if any item failed, so a scheduler can flag the run.
@@ -105,8 +104,54 @@ Options are the same as projects (masterlist filters: `--include-imported`, `--i
 ```
 data/timesheets/masterlist.json
 data/timesheets/ids/<timesheet id>.json
-data/timesheets/_runs/run_<stamp>.json
 ```
+
+## Logging
+
+All objects log to one file in `logs/` (change with `--log-dir`), and to the console:
+
+```
+logs/extract_2026-12-03.log      a new file every day
+logs/extract_2026-12-03_1.log    ...and a new one once the current file reaches --log-max-mb (default 10)
+```
+
+Files older than `--log-retention-days` (default 30, `0` = keep all) are deleted. Every line has
+the run id (`run=20261203-223001`), and runs are separated by blank lines.
+
+| Search for | Meaning |
+|---|---|
+| `RUN START` / `RUN END` | Start/end of a run; `RUN END` has status and counts per object |
+| `RUN BLOCKED` | A run didn't start because another one was still running |
+| `OBJECT START` / `OBJECT END` | One object; `OBJECT END` has its status and counts |
+| `OBJECT FAILED` | An object stopped, e.g. its masterlist request failed |
+| `ITEM OK` | Extracted (and marked as imported, unless `--no-mark-imported`) |
+| `ITEM FAILED` | Extraction failed (item skipped, **not** marked) or marking failed (file was saved) |
+| `ITEM SKIPPED` | Skipped by `--skip-existing`, or a masterlist entry without an id |
+
+Statuses: `OK`, `PARTIAL` (some items failed), `FAILED` (an object stopped), `INTERRUPTED`.
+`-v` adds paging and HTTP request details.
+
+## Scheduling (Windows Task Scheduler)
+
+Only one run can be active at a time (lock file `.extract.lock`). A run that starts while
+another is still going logs `RUN BLOCKED` and exits. The lock is released automatically
+if a run crashes.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Everything succeeded |
+| 1 | Something failed (see `ITEM FAILED` / `OBJECT FAILED` in the log) |
+| 2 | Not started: another run in progress |
+| 130 | Interrupted (Ctrl+C) |
+
+Task settings:
+- Program: `<folder>\.venv\Scripts\python.exe`
+- Arguments: `extract.py all`
+- Start in: `<folder>`
+- Settings tab: "If the task is already running: Do not start a new instance"
+
+Manual full refresh: `python extract.py all --include-imported` (blocked if the scheduled run
+is in progress; just run it again afterwards).
 
 ## Code layout
 
@@ -114,6 +159,8 @@ data/timesheets/_runs/run_<stamp>.json
 |---|---|
 | `pipeline/runner.py` | Shared async flow and CLI options (`Extractor` base class) |
 | `pipeline/common.py` | Helpers: config, JSON writing, masterlist paging |
+| `pipeline/logs.py` | Daily + size rotating log file, run id on every line |
+| `pipeline/lock.py` | Single-run lock |
 | `pipeline/projects.py` | Projects + change orders (`<id>_<co>.json` naming) |
 | `pipeline/timesheets.py` | Time sheets |
 
@@ -125,7 +172,6 @@ calls) and add it to `pipeline/registry.py`; it then appears in `extract.py`.
 
 ## Notes
 
-- The run summary is written even if the run fails or is stopped with Ctrl+C.
 - The list field name in each response is detected (e.g. `Projects`, `TimeSheets`); the
   log's first line shows which field was found, and the masterlist file uses that name.
 - Log lines are printed as items finish, so `[n/total]` order differs from masterlist order.

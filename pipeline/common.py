@@ -1,4 +1,4 @@
-"""Shared helpers: config, logging, JSON IO, async masterlist paging."""
+"""Shared helpers: config, JSON IO, async masterlist paging."""
 from __future__ import annotations
 
 import asyncio
@@ -17,16 +17,6 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = ROOT_DIR / "data"
 
 
-def setup_logging(verbose: bool = False) -> None:
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s | %(levelname)-7s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-    # httpx logs every request at INFO; only show it in verbose mode
-    logging.getLogger("httpx").setLevel(logging.DEBUG if verbose else logging.WARNING)
-
-
 def get_api_key() -> str:
     try:
         from dotenv import load_dotenv
@@ -42,10 +32,6 @@ def get_api_key() -> str:
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def run_stamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
 
 def safe_filename(value: Any) -> str:
@@ -117,7 +103,7 @@ async def fetch_masterlist(
     key, page_items = pick_list(first, list_keys)
     items = list(page_items)
     total = find_first(first, ["TotalCount"])
-    log.info("Page 1: %d item(s)%s (list field: %s)", len(items),
+    log.debug("Page 1: %d item(s)%s (list field: %s)", len(items),
              f" of {total}" if total is not None else "", key)
 
     if total is None:
@@ -129,14 +115,14 @@ async def fetch_masterlist(
                 await method(page_number=page, page_size=page_size, **filters), list_keys)
             items.extend(page_items)
             last = len(page_items)
-            log.info("Page %d: %d item(s)", page, last)
+            log.debug("Page %d: %d item(s)", page, last)
         return key, items
 
     pages = math.ceil(int(total) / page_size)
     if max_pages:
         pages = min(pages, max_pages)
     if pages > 1:
-        log.info("Fetching pages 2-%d concurrently...", pages)
+        log.debug("Fetching pages 2-%d concurrently...", pages)
         rest = await asyncio.gather(*(
             method(page_number=p, page_size=page_size, **filters) for p in range(2, pages + 1)
         ))

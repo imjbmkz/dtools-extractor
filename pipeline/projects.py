@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 
 from .common import find_first, safe_filename
-from .runner import Extractor, ItemKey, cli
+from .runner import Extractor, ItemKey
 
 CO_KEYS = ["CONumber", "CoNumber", "ChangeOrderNumber", "ChangeOrderNo"]
 
@@ -59,10 +59,6 @@ class ProjectsExtractor(Extractor):
     def filename(self, key: ItemKey) -> str:
         return detail_filename(*key)
 
-    def label(self, key):
-        pid, co = key
-        return pid + (f" (CO {co})" if co else "")
-
     def describe(self, key):
         return {"id": key[0], "co_number": key[1]}
 
@@ -80,11 +76,3 @@ class ProjectsExtractor(Extractor):
         pid, co = key
         return await client.mark_project_as_imported(project_id=pid, co_number=co)
 
-
-EXTRACTOR = ProjectsExtractor()
-build_parser = EXTRACTOR.build_parser
-run = EXTRACTOR.run
-main = EXTRACTOR.main
-
-if __name__ == "__main__":
-    cli(EXTRACTOR)
