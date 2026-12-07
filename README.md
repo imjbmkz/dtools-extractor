@@ -95,7 +95,7 @@ python extract.py projects -h                                  # all options
 ### Output
 
 ```
-data/projects/masterlist.json        all masterlist entries + extraction params
+data/projects/masterlist.json        all pages merged, in the API's own response schema
 data/projects/ids/<id>.json          base project
 data/projects/ids/<id>_<co>.json     change order <co>, e.g. proj1_1.json
 ```
@@ -190,7 +190,10 @@ calls) and add it to `pipeline/registry.py`; it then appears in `extract.py`.
 ## Notes
 
 - The list field name in each response is detected (e.g. `Projects`, `TimeSheets`); the
-  log's first line shows which field was found, and the masterlist file uses that name.
+  `MASTERLIST` log line shows which field was found.
+- Files keep the API's response schema: detail files are saved exactly as returned, and
+  `masterlist.json` is page 1's response with every page's items in its list field (other
+  fields such as `TotalCount` keep their original values and order). No ETL metadata is added.
 - Log lines are printed as items finish, so `[n/total]` order differs from masterlist order.
 - Id and change-order fields are read from `Id`/`ProjectId` and `CONumber`/`CoNumber`/
   `ChangeOrderNumber` (see `ID_KEYS` / `CO_KEYS` in `pipeline/projects.py`). A missing,

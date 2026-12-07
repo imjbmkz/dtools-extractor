@@ -29,7 +29,7 @@ from typing import Any, Awaitable
 
 from .common import (
     DEFAULT_DATA_DIR, ROOT_DIR, describe_error, fetch_masterlist, find_first, get_api_key,
-    safe_filename, utc_now_iso, write_json_async,
+    safe_filename, write_json_async,
 )
 
 log = logging.getLogger("dtools_extract")
@@ -261,23 +261,18 @@ class Extractor:
     async def run_async(self, args: argparse.Namespace, stats: ObjectStats,
                         client=None) -> None:
         out_dir = args.data_dir / self.name
-        started = utc_now_iso()
         if client is None:
             client = self.make_client(api_key=get_api_key(), timeout=args.timeout,
                                       max_concurrency=args.concurrency,
                                       retries=args.retries, backoff=args.backoff)
         async with client:
             filters = self.list_filters(args)
-            found_key, items = await fetch_masterlist(
+            found_key, items, first = await fetch_masterlist(
                 self.list_method(client), list_keys=self.list_keys,
                 page_size=args.page_size, max_pages=args.max_pages, **filters)
             stats.masterlist = len(items)
-            await write_json_async(out_dir / "masterlist.json", {
-                "extracted_at_utc": started,
-                "parameters": {**filters, "page_size": args.page_size},
-                "total_count": len(items),
-                found_key or self.list_keys[0]: items,
-            })
+            await write_json_async(out_dir / "masterlist.json",
+                                   merge_pages(first, found_key, items))
             log.info("MASTERLIST %s | %d entries (list field: %s) -> %s/masterlist.json",
                      self.name, len(items), found_key, self.name)
 
@@ -314,6 +309,15 @@ class Extractor:
             log.info("OBJECT END %s | status=%s %s | %.1fs", self.name, stats.status,
                      stats.counts(), stats.seconds)
         return stats
+
+
+def merge_pages(first: dict, list_key: str | None, items: list) -> dict:
+    """The API's own response schema: page 1's response with its list field holding
+    the items of every page. All other fields (e.g. TotalCount) and the field order
+    are kept exactly as the API returned them."""
+    if list_key is None:  # no list field in the response: keep it as returned
+        return first
+    return {k: (items if k == list_key else v) for k, v in first.items()}
 
 
 class Progress:

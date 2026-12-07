@@ -92,11 +92,11 @@ async def fetch_masterlist(
     page_size: int,
     max_pages: int | None = None,
     **filters: Any,
-) -> tuple[str | None, list[dict]]:
+) -> tuple[str | None, list[dict], dict]:
     """Fetch all masterlist pages: page 1 first (for TotalCount), then the rest concurrently.
 
-    Returns (response list key actually found, items). Concurrency is bounded by the
-    async client's max_concurrency.
+    Returns (response list key actually found, all items, page-1 response).
+    Concurrency is bounded by the async client's max_concurrency.
     """
     list_keys = list(list_keys)
     first = await method(page_number=1, page_size=page_size, **filters)
@@ -116,7 +116,7 @@ async def fetch_masterlist(
             items.extend(page_items)
             last = len(page_items)
             log.debug("Page %d: %d item(s)", page, last)
-        return key, items
+        return key, items, first
 
     pages = math.ceil(int(total) / page_size)
     if max_pages:
@@ -128,4 +128,4 @@ async def fetch_masterlist(
         ))
         for response in rest:  # gather keeps page order
             items.extend(pick_list(response, list_keys)[1])
-    return key, items
+    return key, items, first
